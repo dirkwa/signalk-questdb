@@ -1,6 +1,8 @@
 import type { history as HistoryApi } from "@signalk/server-api";
 import { IRouter, type Response as ExpressResponse } from "express";
 import { readFileSync } from "fs";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   errMsg,
   updateImageAfterPluginUpdate,
@@ -48,7 +50,13 @@ import {
 } from "./gpx-import-session.js";
 import { RESTORE_SOURCE, restoreFromHistory } from "./restore.js";
 import { createConsoleProxy } from "./console-proxy.js";
-import { buildFullExportWhere } from "./full-export-range.js";
+import {
+  BACKUP_EXPORT_PROPERTY,
+  ExportError,
+  backupExportOffer,
+  openTableExport,
+  type FullExportDeps,
+} from "./full-export.js";
 import { detectInflux, validateInfluxUrl } from "./influx-detect.js";
 import {
   DEFAULT_WINDOW_MS,
@@ -133,6 +141,7 @@ interface App {
   setPluginStatus: (msg: string) => void;
   setPluginError: (msg: string) => void;
   handleMessage: (pluginId: string, delta: unknown) => void;
+  emitPropertyValue: (name: string, value: unknown) => void;
   selfContext: string;
   selfId: string;
   streambundle: {
@@ -543,6 +552,39 @@ export default (app: App) => {
     const port = currentConfig?.questdbHttpPort ?? QUESTDB_INTERNAL_HTTP_PORT;
     return `http://${host}:${port}`;
   }
+
+  const fullExportDeps: FullExportDeps = {
+    tables: FULL_EXPORT_TABLES,
+    connected: () => queryClient !== null,
+    exportUrl: (sql) => {
+      const url = new URL("/exp", questdbHttpBaseUrl());
+      url.searchParams.set("query", sql);
+      url.searchParams.set("fmt", "parquet");
+      const codec = currentConfig?.compression ?? "lz4";
+      if (codec !== "none") {
+        url.searchParams.set(
+          "compression_codec",
+          codec === "lz4" ? "LZ4_RAW" : "ZSTD",
+        );
+        if (codec === "zstd") {
+          url.searchParams.set(
+            "compression_level",
+            String(currentConfig?.compressionLevel ?? 3),
+          );
+        }
+      }
+      return url;
+    },
+    exportStarted: () => {
+      questdbExportsRunning++;
+    },
+    exportEnded: () => {
+      questdbExportsRunning--;
+    },
+  };
+  // Once per server process: Signal K restarts the plugin on every config
+  // save, and PropertyValues keep every value, capped server-wide.
+  let backupExportOffered = false;
 
   // Built once; it resolves the upstream lazily on every request so a
   // container restart (which can change the resolved address) is picked up
@@ -2041,6 +2083,13 @@ export default (app: App) => {
     schema: ConfigSchema,
 
     start(config: Config) {
+      if (!backupExportOffered) {
+        app.emitPropertyValue(
+          BACKUP_EXPORT_PROPERTY,
+          backupExportOffer(fullExportDeps),
+        );
+        backupExportOffered = true;
+      }
       // Server does not await start(), so run async init in a
       // self-contained promise that handles its own errors.
 
@@ -4165,156 +4214,48 @@ export default (app: App) => {
       // from /api/export, which is range-bounded (from/to required) and
       // hardwired to the `signalk` value table.
       router.get("/api/full-export/:table", async (req, res) => {
+        // Half-open [from, to) range, both required together. Lets the
+        // backup plugin slice the table into kopia-dedup-friendly weekly
+        // shards. Omitting both keeps the full-table behavior.
+        // Reject repeated params (`?from=A&from=B` → string[]) — silently
+        // downgrading to full-export hides the bug from the caller.
+        const rawFrom = req.query.from;
+        const rawTo = req.query.to;
+        if (
+          (rawFrom !== undefined && typeof rawFrom !== "string") ||
+          (rawTo !== undefined && typeof rawTo !== "string")
+        ) {
+          res
+            .status(400)
+            .json({ error: "from and to must each be a single value" });
+          return;
+        }
+
+        const table = req.params.table;
+        let source: Readable;
         try {
-          if (!queryClient) {
-            res.status(503).json({ error: "QuestDB not connected" });
-            return;
-          }
-          const table = req.params.table;
-          if (!FULL_EXPORT_TABLE_SET.has(table)) {
-            res.status(404).json({ error: `Unknown table: ${table}` });
-            return;
-          }
-
-          // Half-open [from, to) range, both required together. Lets the
-          // backup plugin slice the table into kopia-dedup-friendly weekly
-          // shards. Omitting both keeps the full-table behavior.
-          // Reject repeated params (`?from=A&from=B` → string[]) — silently
-          // downgrading to full-export hides the bug from the caller.
-          const rawFrom = req.query.from;
-          const rawTo = req.query.to;
-          if (
-            (rawFrom !== undefined && typeof rawFrom !== "string") ||
-            (rawTo !== undefined && typeof rawTo !== "string")
-          ) {
-            res
-              .status(400)
-              .json({ error: "from and to must each be a single value" });
-            return;
-          }
-          const rangeResult = buildFullExportWhere(rawFrom, rawTo);
-          if (!rangeResult.ok) {
-            res.status(400).json({ error: rangeResult.error });
-            return;
-          }
-
-          // No ORDER BY — QuestDB rows are already returned in designated-
-          // timestamp order, and adding ORDER BY forces a sort over the full
-          // table that's slow on the Pi for the wide signalk table.
-          const sql = `SELECT * FROM ${table}${rangeResult.where}`;
-
-          const expUrl = new URL("/exp", questdbHttpBaseUrl());
-          expUrl.searchParams.set("query", sql);
-          expUrl.searchParams.set("fmt", "parquet");
-          const codec = currentConfig?.compression ?? "lz4";
-          if (codec !== "none") {
-            expUrl.searchParams.set(
-              "compression_codec",
-              codec === "lz4" ? "LZ4_RAW" : "ZSTD",
-            );
-            if (codec === "zstd") {
-              expUrl.searchParams.set(
-                "compression_level",
-                String(currentConfig?.compressionLevel ?? 3),
-              );
-            }
-          }
-
-          // Manual AbortController so we can cancel the upstream fetch
-          // when EITHER (a) the 10-min cap fires for runaway queries, or
-          // (b) the downstream client (the backup plugin) disconnects
-          // mid-stream. Without (b), QuestDB keeps streaming bytes into
-          // a closed socket until the timeout — wasteful on a Pi.
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => {
-            controller.abort();
-          }, 600_000);
-          const onClientClose = () => {
-            controller.abort();
-          };
-          res.once("close", onClientClose);
-
-          // Pre-stream phase: fetch + status check. Any failure here
-          // ends in a 4xx/5xx JSON response, no headers committed to
-          // the body yet.
-          let qdbRes: Response;
-          try {
-            qdbRes = await fetch(expUrl.toString(), {
-              signal: controller.signal,
-            });
-          } catch (fetchErr) {
-            clearTimeout(timeoutId);
-            res.removeListener("close", onClientClose);
-            const msg =
-              fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
-            if (!res.headersSent) {
-              res.status(502).json({ error: `QuestDB unreachable: ${msg}` });
-            }
-            return;
-          }
-          if (!qdbRes.ok || !qdbRes.body) {
-            clearTimeout(timeoutId);
-            res.removeListener("close", onClientClose);
-            const body = await qdbRes.text().catch(() => "");
-            res.status(502).json({
-              error: `QuestDB export failed: ${body}`,
-            });
-            return;
-          }
-
-          // Streaming phase: headers are committed at the first write,
-          // so we can no longer switch to a JSON error. Best we can do
-          // on stream failure is break the connection, so the client sees
-          // the truncation.
-          res.setHeader("Content-Type", "application/vnd.apache.parquet");
-          res.setHeader(
-            "Content-Disposition",
-            `attachment; filename="${table}.parquet"`,
-          );
-
-          const reader = qdbRes.body.getReader();
-          // QuestDB answered and streams: its one worker is busy until the
-          // stream ends (see questdbExportsRunning).
-          questdbExportsRunning++;
-          let complete = false;
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) {
-                complete = true;
-                break;
-              }
-              if (!res.write(value) && !(await drained(res, controller.signal)))
-                break;
-            }
-          } catch (streamErr) {
-            app.debug("full-export stream error:", streamErr);
-          } finally {
-            questdbExportsRunning--;
-            clearTimeout(timeoutId);
-            res.removeListener("close", onClientClose);
-            // Cancel the upstream reader so QuestDB's connection is
-            // closed promptly. cancel() throws if the stream already
-            // ended cleanly — that's fine, swallow it.
-            try {
-              await reader.cancel();
-            } catch {
-              // already finished
-            }
-            if (!res.writableEnded) {
-              // Same as /api/export: a truncated file must not end cleanly.
-              if (complete) res.end();
-              else res.destroy();
-            }
-          }
+          source = await openTableExport(fullExportDeps, table, rawFrom, rawTo);
         } catch (err) {
-          // Pre-fetch errors only (URL construction etc.) — the inner
-          // streaming block has its own finally for cleanup.
-          if (!res.headersSent) {
-            res.status(500).json({
-              error: err instanceof Error ? err.message : "Unknown error",
-            });
-          }
+          const status = err instanceof ExportError ? err.status : 500;
+          res.status(status).json({
+            error: err instanceof Error ? err.message : "Unknown error",
+          });
+          return;
+        }
+
+        // Headers are committed at the first write, so a failure from
+        // here on can only break the connection: pipeline destroys the
+        // response, and the client sees the truncation. A client that
+        // leaves destroys the source, which cancels the query at QuestDB.
+        res.setHeader("Content-Type", "application/vnd.apache.parquet");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${table}.parquet"`,
+        );
+        try {
+          await pipeline(source, res);
+        } catch (streamErr) {
+          app.debug("full-export stream error:", streamErr);
         }
       });
     },
