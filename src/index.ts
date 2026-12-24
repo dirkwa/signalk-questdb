@@ -4232,15 +4232,30 @@ export default (app: App) => {
         }
 
         const table = req.params.table;
+        // Until the stream exists, a client that leaves cancels the query here;
+        // from then on pipeline does it by destroying the source.
+        const disconnected = new AbortController();
+        const onClose = () => {
+          if (!res.writableFinished) disconnected.abort();
+        };
+        res.once("close", onClose);
         let source: Readable;
         try {
-          source = await openTableExport(fullExportDeps, table, rawFrom, rawTo);
+          source = await openTableExport(
+            fullExportDeps,
+            table,
+            rawFrom,
+            rawTo,
+            disconnected.signal,
+          );
         } catch (err) {
           const status = err instanceof ExportError ? err.status : 500;
           res.status(status).json({
             error: err instanceof Error ? err.message : "Unknown error",
           });
           return;
+        } finally {
+          res.off("close", onClose);
         }
 
         // Headers are committed at the first write, so a failure from

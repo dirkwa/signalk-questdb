@@ -180,6 +180,51 @@ describe("openTableExport", () => {
     assert.equal(h.running(), 0);
   });
 
+  // An error answer whose body never ends, until its request is aborted.
+  const stalledError = (h: () => Harness) => () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          h()
+            .signals.at(-1)
+            ?.addEventListener("abort", () => {
+              controller.error(new Error("aborted"));
+            });
+        },
+      }),
+      { status: 500 },
+    );
+
+  it("cancels a stalled error answer when the caller aborts", async () => {
+    const h: Harness = harness(stalledError(() => h));
+    const controller = new AbortController();
+    const opening = openTableExport(
+      h.deps,
+      "signalk",
+      undefined,
+      undefined,
+      controller.signal,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(
+      opening,
+      (err) => err instanceof ExportError && err.status === 502,
+    );
+    assert.equal(h.running(), 0);
+  });
+
+  it("cancels a stalled error answer at the timeout", async () => {
+    const h: Harness = harness(
+      stalledError(() => h),
+      { timeoutMs: 20 },
+    );
+    await assert.rejects(
+      openTableExport(h.deps, "signalk", undefined, undefined),
+      (err) => err instanceof ExportError && err.status === 502,
+    );
+  });
+
   it("cancels a query that runs past the timeout", async () => {
     const h = harness(endless, { timeoutMs: 20 });
     const stream = await openTableExport(

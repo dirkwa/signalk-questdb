@@ -90,8 +90,9 @@ export async function openTableExport(
     throw new ExportError(502, `QuestDB unreachable: ${msg}`);
   }
   if (!res.ok || !res.body) {
-    release();
+    // Read under the timeout and the caller's signal, so a stalled error answer is cancelled too.
     const body = await res.text().catch(() => "");
+    release();
     throw new ExportError(502, `QuestDB export failed: ${body}`);
   }
 
