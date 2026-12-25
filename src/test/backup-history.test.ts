@@ -379,6 +379,19 @@ describe("loadBackupHistory", () => {
     assert.match(h.errors[0], /damaged\.parquet from the backup is left out/);
   });
 
+  it("leaves out a file with a damaged ZSTD page", async () => {
+    const damaged = path.join(root, "damaged.parquet");
+    const content = await readFile(path.join(FIXTURES, "signalk_str.parquet"));
+    const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+    content.fill(0xff, content.indexOf(magic), content.indexOf(magic) + 4);
+    await writeFile(damaged, content);
+    const h = harness({
+      files: [{ table: "signalk_str", name: "damaged.parquet", path: damaged }],
+    });
+    assert.equal(await loadBackupHistory(h.deps), 0);
+    assert.match(h.errors[0], /damaged\.parquet from the backup is left out/);
+  });
+
   it("tries again a file the file system refuses for a moment", async () => {
     const late = path.join(root, "late.parquet");
     const h = harness({

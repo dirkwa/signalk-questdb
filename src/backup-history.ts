@@ -342,12 +342,13 @@ function messageOf(err: unknown): string {
 class UnreadableFile extends Error {}
 
 // A read the file system refused may work the next time; what cannot be
-// decoded never will.
+// decoded never will. File system codes are strings, the ZSTD decoder's are
+// numbers.
 async function readable<T>(read: Promise<T>): Promise<T> {
   try {
     return await read;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== undefined) throw err;
+    if (typeof (err as { code?: unknown }).code === "string") throw err;
     throw new UnreadableFile(messageOf(err));
   }
 }
