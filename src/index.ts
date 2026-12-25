@@ -107,6 +107,7 @@ import {
   backupHistoryFiles,
   isDatabaseEmpty,
   loadBackupHistory,
+  tablesWithoutDedup,
   type BackupHistoryFile,
 } from "./backup-history.js";
 import {
@@ -2102,6 +2103,8 @@ export default (app: App) => {
     files: BackupHistoryFile[];
     loaded: string[];
     purgedAt?: string;
+    /** Tables that would keep a row twice; the load then does not start. */
+    withoutDedup: string[];
   }
 
   // A full restore with signalk-backup puts its export files back, not the
@@ -2122,13 +2125,18 @@ export default (app: App) => {
     if (files.length === 0) return null;
     const empty = await isDatabaseEmpty(client);
     if (!empty && loaded === undefined) return null;
-    const plan = { files, loaded: empty ? [] : (loaded ?? []), purgedAt };
+    const plan = {
+      files,
+      loaded: empty ? [] : (loaded ?? []),
+      purgedAt,
+      withoutDedup: await tablesWithoutDedup(client, files),
+    };
     await store.save({ purgedAt, loaded: plan.loaded }, () => !signal.aborted);
     return plan;
   }
 
   async function loadHistoryFromBackup(
-    { files, loaded, purgedAt }: BackupHistoryPlan,
+    { files, loaded, purgedAt, withoutDedup }: BackupHistoryPlan,
     client: QueryClient,
     target: ILPWriter,
   ): Promise<void> {
@@ -2144,6 +2152,11 @@ export default (app: App) => {
       }
     };
     try {
+      if (withoutDedup.length > 0) {
+        throw new Error(
+          `${withoutDedup.join(", ")} without the plugin's deduplication keys`,
+        );
+      }
       const store = backupHistoryState();
       const rows = await loadBackupHistory({
         queryClient: client,

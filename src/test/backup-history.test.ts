@@ -9,6 +9,7 @@ import {
   backupHistoryFiles,
   isDatabaseEmpty,
   loadBackupHistory,
+  tablesWithoutDedup,
   type BackupHistoryDeps,
   type BackupHistoryFile,
 } from "../backup-history.js";
@@ -180,6 +181,35 @@ describe("isDatabaseEmpty", () => {
     assert.equal(
       await isDatabaseEmpty(withRowIn("signalk_position_archive")),
       false,
+    );
+  });
+});
+
+describe("tablesWithoutDedup", () => {
+  it("names the tables that lack the plugin's keys, of those with files", async () => {
+    const keys: Record<string, string[]> = {
+      signalk: ["ts", "path", "context", "source"],
+      signalk_str: ["ts", "path", "context"],
+      signalk_position: [],
+    };
+    const files = Object.keys(keys).map((table) => ({
+      table,
+      name: `${table}.parquet`,
+      path: "",
+    }));
+    const queryClient = {
+      exec: async (sql: string) => {
+        const table = /table_columns\('(\w+)'\)/.exec(sql)![1];
+        return result(keys[table].map((key) => [key]));
+      },
+    };
+    assert.deepEqual(await tablesWithoutDedup(queryClient, files), [
+      "signalk_str",
+      "signalk_position",
+    ]);
+    assert.deepEqual(
+      await tablesWithoutDedup(queryClient, files.slice(0, 1)),
+      [],
     );
   });
 });

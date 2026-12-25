@@ -272,6 +272,34 @@ describe("backup export offer", () => {
     });
   });
 
+  it("does not take a QuestDB that fails for one without ranges", async () => {
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async () => {
+          throw new Error("The operation was aborted due to timeout");
+        },
+      }).deps,
+    );
+    await rejectsWith(offer.getJson(["tables"]), 502);
+  });
+
+  it("names no ranges for a table that is missing", async () => {
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async (sql) => {
+          if (sql.includes("('signalk_str')")) {
+            throw new Error("table does not exist [table=signalk_str]");
+          }
+          return { dataset: [] };
+        },
+      }).deps,
+    );
+    assert.deepEqual(await offer.getJson(["tables"]), {
+      tables: ["signalk", "signalk_str"],
+      ranges: { signalk: [] },
+    });
+  });
+
   it("refuses to list or export while the history of a backup is loading", async () => {
     const h = harness(bytes("PAR1"), { loadingHistory: () => true });
     const offer = backupExportOffer(h.deps);

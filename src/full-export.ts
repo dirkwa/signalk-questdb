@@ -7,6 +7,7 @@
 
 import { Readable } from "node:stream";
 import { buildFullExportWhere } from "./full-export-range.js";
+import { isMissingTable, isUnsupportedQuery } from "./schema-errors.js";
 
 export const BACKUP_EXPORT_PROPERTY = "signalk-backup:exporters";
 const PLUGIN_ID = "signalk-questdb";
@@ -60,24 +61,31 @@ export interface TableList {
  * The exported tables and when their rows are from, so that a reader can fetch
  * a long history in slices. A range per partition, not one per table: a single
  * row from 1970, written before the clock was set, would stretch that one over
- * thousands of empty weeks. Left out when QuestDB does not list its partitions.
+ * thousands of empty weeks. Left out for a QuestDB too old to name them.
  */
 export async function listTables(deps: FullExportDeps): Promise<TableList> {
   readyOrThrow(deps);
   const tables = [...deps.tables];
-  try {
-    const ranges: TableList["ranges"] = {};
-    for (const table of tables) {
+  const ranges: TableList["ranges"] = {};
+  for (const table of tables) {
+    try {
       const { dataset } = await deps.query(
         `SELECT minTimestamp, maxTimestamp FROM table_partitions('${table}') ` +
           `WHERE numRows > 0 AND minTimestamp IS NOT NULL AND maxTimestamp IS NOT NULL`,
       );
       ranges[table] = dataset.map(([from, to]) => [String(from), String(to)]);
+    } catch (err) {
+      if (isUnsupportedQuery(err)) return { tables };
+      if (isMissingTable(err)) continue;
+      // Without ranges the reader would take this for a QuestDB that never
+      // names them, and leave out weeks or fetch empty ones.
+      throw new ExportError(
+        502,
+        `QuestDB did not list its partitions: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
-    return { tables, ranges };
-  } catch {
-    return { tables };
   }
+  return { tables, ranges };
 }
 
 /**
