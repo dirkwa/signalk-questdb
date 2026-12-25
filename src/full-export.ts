@@ -7,6 +7,7 @@
 
 import { Readable } from "node:stream";
 import { buildFullExportWhere } from "./full-export-range.js";
+import { isMissingTable, isUnsupportedQuery } from "./schema-errors.js";
 
 export const BACKUP_EXPORT_PROPERTY = "signalk-backup:exporters";
 const PLUGIN_ID = "signalk-questdb";
@@ -29,6 +30,7 @@ export interface FullExportDeps {
   // While the history of a restored backup is being loaded: an export of the
   // half-filled tables would replace the very files it is loaded from.
   loadingHistory(): boolean;
+  query(sql: string): Promise<{ dataset: unknown[][] }>;
   // QuestDB's /exp URL for the query, with the configured compression.
   exportUrl(sql: string): URL;
   // While QuestDB streams an export its one worker is busy, so the
@@ -39,7 +41,7 @@ export interface FullExportDeps {
   timeoutMs?: number;
 }
 
-export function readyOrThrow(deps: FullExportDeps): void {
+function readyOrThrow(deps: FullExportDeps): void {
   if (!deps.connected()) throw new ExportError(503, "QuestDB not connected");
   if (deps.loadingHistory()) {
     throw new ExportError(
@@ -47,6 +49,43 @@ export function readyOrThrow(deps: FullExportDeps): void {
       "The history from a backup is still being loaded",
     );
   }
+}
+
+export interface TableList {
+  tables: string[];
+  /** Per table, the times of the first and last row of each partition. */
+  ranges?: Record<string, [from: string, to: string][]>;
+}
+
+/**
+ * The exported tables and when their rows are from, so that a reader can fetch
+ * a long history in slices. A range per partition, not one per table: a single
+ * row from 1970, written before the clock was set, would stretch that one over
+ * thousands of empty weeks. Left out for a QuestDB too old to name them.
+ */
+export async function listTables(deps: FullExportDeps): Promise<TableList> {
+  readyOrThrow(deps);
+  const tables = [...deps.tables];
+  const ranges: TableList["ranges"] = {};
+  for (const table of tables) {
+    try {
+      const { dataset } = await deps.query(
+        `SELECT minTimestamp, maxTimestamp FROM table_partitions('${table}') ` +
+          `WHERE numRows > 0 AND minTimestamp IS NOT NULL AND maxTimestamp IS NOT NULL`,
+      );
+      ranges[table] = dataset.map(([from, to]) => [String(from), String(to)]);
+    } catch (err) {
+      if (isUnsupportedQuery(err)) return { tables };
+      if (isMissingTable(err)) continue;
+      // Without ranges the reader would take this for a QuestDB that never
+      // names them, and leave out weeks or fetch empty ones.
+      throw new ExportError(
+        502,
+        `QuestDB did not list its partitions: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  return { tables, ranges };
 }
 
 /**
@@ -137,8 +176,7 @@ export function backupExportOffer(deps: FullExportDeps): BackupExportOffer {
     pluginId: PLUGIN_ID,
     getJson: async (path) => {
       if (path.length !== 1 || path[0] !== "tables") throw unknownPath(path);
-      readyOrThrow(deps);
-      return { tables: [...deps.tables] };
+      return listTables(deps);
     },
     getStream: async (path, { signal, query }) => {
       if (path.length !== 1) throw unknownPath(path);

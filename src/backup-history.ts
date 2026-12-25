@@ -91,6 +91,15 @@ const WRITE_ROW: Record<string, (w: HistoryWriter, r: Row) => boolean> = {
   [ARCHIVE_TABLES.signalk_position]: position("signalk_position_archive"),
 };
 const TABLES = Object.keys(WRITE_ROW);
+const POSITION_KEYS = ["context", "source", "ts"];
+const VALUE_KEYS = ["context", "path", "source", "ts"];
+const DEDUP_KEYS: Record<string, string[]> = {
+  signalk: VALUE_KEYS,
+  signalk_str: VALUE_KEYS,
+  signalk_position: POSITION_KEYS,
+  [ARCHIVE_TABLES.signalk]: VALUE_KEYS,
+  [ARCHIVE_TABLES.signalk_position]: POSITION_KEYS,
+};
 const ARCHIVES: ReadonlySet<string> = new Set(Object.values(ARCHIVE_TABLES));
 
 function optional(value: unknown): string | undefined {
@@ -235,6 +244,26 @@ async function readManifest(
   return shards;
 }
 
+/**
+ * Tables of `files` that do not upsert on the plugin's keys: an external
+ * QuestDB can hold one its migration could not change. Loading a file twice,
+ * which every retry does, is only harmless with these keys.
+ */
+export async function tablesWithoutDedup(
+  queryClient: Pick<QueryClient, "exec">,
+  files: readonly BackupHistoryFile[],
+): Promise<string[]> {
+  const wrong: string[] = [];
+  for (const table of new Set(files.map((f) => f.table))) {
+    const { dataset } = await queryClient.exec(
+      `SELECT "column" FROM table_columns('${table}') WHERE upsertKey`,
+    );
+    const keys = dataset.map(([column]) => String(column)).sort();
+    if (keys.join() !== DEDUP_KEYS[table].join()) wrong.push(table);
+  }
+  return wrong;
+}
+
 export async function isDatabaseEmpty(
   queryClient: Pick<QueryClient, "exec">,
 ): Promise<boolean> {
@@ -267,7 +296,9 @@ export async function loadBackupHistory(
   const loaded = new Set(deps.loaded);
   let rows = 0;
   for (const batch of batches(deps.files.filter((f) => !loaded.has(f.name)))) {
-    deps.progress(loaded.size, deps.files.length);
+    // Retention can have dropped a loaded file from the plan since.
+    const done = deps.files.filter((f) => loaded.has(f.name)).length;
+    deps.progress(done, deps.files.length);
     for (;;) {
       if (!deps.active()) return null;
       try {

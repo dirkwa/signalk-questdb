@@ -165,7 +165,8 @@ CSV.
 whole table as Parquet, for snapshot and backup tooling that wants the full
 content sliced into dedup-friendly shards (kopia, for instance). Tables:
 `signalk`, `signalk_str`, `signalk_position`, `signalk_archive`, `signalk_position_archive`
-(`/full-export/tables` lists them). The archive tables hold the own vessel's
+(`/full-export/tables` lists them, with the times of the first and last row of
+each partition under `ranges`). The archive tables hold the own vessel's
 history beyond retention and every imported track, so a backup that is meant to
 outlive retention needs them too.
 

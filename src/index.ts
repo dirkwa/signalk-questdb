@@ -54,8 +54,8 @@ import {
   BACKUP_EXPORT_PROPERTY,
   ExportError,
   backupExportOffer,
+  listTables,
   openTableExport,
-  readyOrThrow,
   type FullExportDeps,
 } from "./full-export.js";
 import { detectInflux, validateInfluxUrl } from "./influx-detect.js";
@@ -107,6 +107,7 @@ import {
   backupHistoryFiles,
   isDatabaseEmpty,
   loadBackupHistory,
+  tablesWithoutDedup,
   type BackupHistoryFile,
 } from "./backup-history.js";
 import {
@@ -572,6 +573,9 @@ export default (app: App) => {
     tables: FULL_EXPORT_TABLES,
     connected: () => queryClient !== null,
     loadingHistory: () => backupHistoryPending,
+    query: (sql) =>
+      queryClient?.exec(sql) ??
+      Promise.reject(new Error("QuestDB not connected")),
     exportUrl: (sql) => {
       const url = new URL("/exp", questdbHttpBaseUrl());
       url.searchParams.set("query", sql);
@@ -2099,6 +2103,8 @@ export default (app: App) => {
     files: BackupHistoryFile[];
     loaded: string[];
     purgedAt?: string;
+    /** Tables that would keep a row twice; the load then does not start. */
+    withoutDedup: string[];
   }
 
   // A full restore with signalk-backup puts its export files back, not the
@@ -2119,13 +2125,22 @@ export default (app: App) => {
     if (files.length === 0) return null;
     const empty = await isDatabaseEmpty(client);
     if (!empty && loaded === undefined) return null;
-    const plan = { files, loaded: empty ? [] : (loaded ?? []), purgedAt };
+    const alreadyLoaded = empty ? [] : (loaded ?? []);
+    const plan = {
+      files,
+      loaded: alreadyLoaded,
+      purgedAt,
+      withoutDedup: await tablesWithoutDedup(
+        client,
+        files.filter((f) => !alreadyLoaded.includes(f.name)),
+      ),
+    };
     await store.save({ purgedAt, loaded: plan.loaded }, () => !signal.aborted);
     return plan;
   }
 
   async function loadHistoryFromBackup(
-    { files, loaded, purgedAt }: BackupHistoryPlan,
+    { files, loaded, purgedAt, withoutDedup }: BackupHistoryPlan,
     client: QueryClient,
     target: ILPWriter,
   ): Promise<void> {
@@ -2141,6 +2156,11 @@ export default (app: App) => {
       }
     };
     try {
+      if (withoutDedup.length > 0) {
+        throw new Error(
+          `${withoutDedup.join(", ")} without the plugin's deduplication keys`,
+        );
+      }
       const store = backupHistoryState();
       const rows = await loadBackupHistory({
         queryClient: client,
@@ -4340,17 +4360,15 @@ export default (app: App) => {
       // List the tables a backup-style "full export" caller should pull.
       // The allowlist (FULL_EXPORT_TABLES) is module-level so both this
       // listing and the per-table export below stay in sync.
-      router.get("/api/full-export/tables", (_req, res) => {
+      router.get("/api/full-export/tables", async (_req, res) => {
         try {
-          readyOrThrow(fullExportDeps);
+          res.json(await listTables(fullExportDeps));
         } catch (err) {
           const status = err instanceof ExportError ? err.status : 500;
           res.status(status).json({
             error: err instanceof Error ? err.message : String(err),
           });
-          return;
         }
-        res.json({ tables: FULL_EXPORT_TABLES });
       });
 
       // Full-content export: stream EVERY row of one table as Parquet.

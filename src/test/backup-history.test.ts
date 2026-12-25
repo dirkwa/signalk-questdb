@@ -9,6 +9,7 @@ import {
   backupHistoryFiles,
   isDatabaseEmpty,
   loadBackupHistory,
+  tablesWithoutDedup,
   type BackupHistoryDeps,
   type BackupHistoryFile,
 } from "../backup-history.js";
@@ -184,6 +185,35 @@ describe("isDatabaseEmpty", () => {
   });
 });
 
+describe("tablesWithoutDedup", () => {
+  it("names the tables that lack the plugin's keys, of those with files", async () => {
+    const keys: Record<string, string[]> = {
+      signalk: ["ts", "path", "context", "source"],
+      signalk_str: ["ts", "path", "context"],
+      signalk_position: [],
+    };
+    const files = Object.keys(keys).map((table) => ({
+      table,
+      name: `${table}.parquet`,
+      path: "",
+    }));
+    const queryClient = {
+      exec: async (sql: string) => {
+        const table = /table_columns\('(\w+)'\)/.exec(sql)![1];
+        return result(keys[table].map((key) => [key]));
+      },
+    };
+    assert.deepEqual(await tablesWithoutDedup(queryClient, files), [
+      "signalk_str",
+      "signalk_position",
+    ]);
+    assert.deepEqual(
+      await tablesWithoutDedup(queryClient, files.slice(0, 1)),
+      [],
+    );
+  });
+});
+
 describe("BackupHistoryStateFile", () => {
   it("round-trips, and goes when there is nothing to remember", async () => {
     const file = path.join(root, "state.json");
@@ -350,6 +380,17 @@ describe("loadBackupHistory", () => {
     assert.deepEqual(h.saved, [
       ["signalk.parquet", "signalk_position.parquet"],
     ]);
+  });
+
+  it("counts only the files of this load as progress", async () => {
+    const progress: string[] = [];
+    const h = harness({
+      files: [fixture("signalk"), fixture("signalk_position")],
+      loaded: ["dropped_1.parquet", "dropped_2.parquet", "signalk.parquet"],
+      progress: (done, total) => progress.push(`${done}/${total}`),
+    });
+    await loadBackupHistory(h.deps);
+    assert.deepEqual(progress, ["1/2"]);
   });
 
   it("confirms the files of a table together, by their last row", async () => {

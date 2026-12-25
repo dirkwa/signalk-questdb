@@ -39,3 +39,8 @@ export function isMissingSourceColumn(err: unknown): boolean {
 export function isMissingTable(err: unknown): boolean {
   return /table does not exist/i.test(message(err));
 }
+
+/** Whether the query asks for something this version of QuestDB does not have. */
+export function isUnsupportedQuery(err: unknown): boolean {
+  return /unknown function name|invalid column/i.test(message(err));
+}

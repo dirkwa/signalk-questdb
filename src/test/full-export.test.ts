@@ -40,6 +40,7 @@ function harness(
       tables: ["signalk", "signalk_str"],
       connected: () => true,
       loadingHistory: () => false,
+      query: async () => ({ dataset: [] }),
       exportUrl: (sql) => {
         const url = new URL("http://questdb.invalid/exp");
         url.searchParams.set("query", sql);
@@ -242,12 +243,61 @@ describe("openTableExport", () => {
 
 describe("backup export offer", () => {
   it("lists the tables like /api/full-export/tables", async () => {
-    const offer = backupExportOffer(harness(bytes("")).deps);
+    const row = ["2026-08-03T00:00:01.000000Z", "2026-08-03T23:59:59.500000Z"];
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async (sql) => ({
+          dataset: sql.includes("('signalk')") ? [row] : [],
+        }),
+      }).deps,
+    );
     assert.equal(offer.pluginId, "signalk-questdb");
     assert.deepEqual(await offer.getJson(["tables"]), {
       tables: ["signalk", "signalk_str"],
+      ranges: { signalk: [row], signalk_str: [] },
     });
     await assert.rejects(offer.getJson(["signalk"]), /unknown export path/);
+  });
+
+  it("lists the tables without ranges when QuestDB does not name them", async () => {
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async () => {
+          throw new Error("unknown function name: table_partitions");
+        },
+      }).deps,
+    );
+    assert.deepEqual(await offer.getJson(["tables"]), {
+      tables: ["signalk", "signalk_str"],
+    });
+  });
+
+  it("does not take a QuestDB that fails for one without ranges", async () => {
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async () => {
+          throw new Error("The operation was aborted due to timeout");
+        },
+      }).deps,
+    );
+    await rejectsWith(offer.getJson(["tables"]), 502);
+  });
+
+  it("names no ranges for a table that is missing", async () => {
+    const offer = backupExportOffer(
+      harness(bytes(""), {
+        query: async (sql) => {
+          if (sql.includes("('signalk_str')")) {
+            throw new Error("table does not exist [table=signalk_str]");
+          }
+          return { dataset: [] };
+        },
+      }).deps,
+    );
+    assert.deepEqual(await offer.getJson(["tables"]), {
+      tables: ["signalk", "signalk_str"],
+      ranges: { signalk: [] },
+    });
   });
 
   it("refuses to list or export while the history of a backup is loading", async () => {
