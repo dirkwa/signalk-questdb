@@ -2017,9 +2017,10 @@ export default (app: App) => {
     // reads pluginRunning and everything before this point can still throw
     // and abandon the start.
     //
-    if (historyToLoad) {
+    // A stop during the awaits above has ended this start.
+    if (historyToLoad && !signal.aborted) {
       void loadHistoryFromBackup(historyToLoad, queryClient, writer);
-    } else {
+    } else if (!historyToLoad) {
       backupHistoryPending = false;
     }
 
@@ -3160,6 +3161,12 @@ export default (app: App) => {
             queryClient = null;
 
             app.setPluginStatus("Removing QuestDB container and data...");
+            // Deleted on purpose, so the next start must not load it again from
+            // the export files signalk-backup keeps. Saved first: if it cannot
+            // be, nothing is deleted.
+            await backupHistoryState().save({
+              purgedAt: new Date().toISOString(),
+            });
             try {
               if (mount.wipe === "runtime") {
                 await containers.removeManagedData!(
@@ -3186,11 +3193,6 @@ export default (app: App) => {
               // for, and the position would outlive the database once it is
               // deleted by hand.
               await checkpoints.clear();
-              // Deleted on purpose, so the next start must not load it again
-              // from the export files signalk-backup keeps.
-              await backupHistoryState().save({
-                purgedAt: new Date().toISOString(),
-              });
             }
           };
 

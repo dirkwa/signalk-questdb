@@ -235,7 +235,6 @@ async function readManifest(
   return shards;
 }
 
-/** Whether nothing has ever been recorded into this database. */
 export async function isDatabaseEmpty(
   queryClient: Pick<QueryClient, "exec">,
 ): Promise<boolean> {

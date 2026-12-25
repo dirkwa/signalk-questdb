@@ -250,6 +250,17 @@ describe("backup export offer", () => {
     await assert.rejects(offer.getJson(["signalk"]), /unknown export path/);
   });
 
+  it("refuses to list or export while the history of a backup is loading", async () => {
+    const h = harness(bytes("PAR1"), { loadingHistory: () => true });
+    const offer = backupExportOffer(h.deps);
+    await rejectsWith(offer.getJson(["tables"]), 503);
+    await rejectsWith(
+      offer.getStream(["signalk"], { signal: AbortSignal.timeout(5000) }),
+      503,
+    );
+    assert.equal(h.urls.length, 0);
+  });
+
   it("refuses to list while QuestDB is not connected", async () => {
     const offer = backupExportOffer({
       ...harness(bytes("")).deps,
