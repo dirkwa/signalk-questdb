@@ -350,6 +350,19 @@ describe("loadBackupHistory", () => {
     ]);
   });
 
+  it("confirms the files of a table together, by their last row", async () => {
+    const again = { ...fixture("signalk"), name: "signalk_2.parquet" };
+    const h = harness({
+      files: [fixture("signalk"), again, fixture("signalk_position")],
+    });
+    assert.equal(await loadBackupHistory(h.deps), 6);
+    assert.equal(h.queries.length, 2);
+    assert.deepEqual(h.saved, [
+      ["signalk.parquet", "signalk_2.parquet"],
+      ["signalk.parquet", "signalk_2.parquet", "signalk_position.parquet"],
+    ]);
+  });
+
   it("leaves out a file it cannot read, with an error, and goes on", async () => {
     const damaged = path.join(root, "damaged.parquet");
     await writeFile(damaged, "not parquet");

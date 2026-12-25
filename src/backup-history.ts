@@ -30,6 +30,7 @@ const WEEK_MS = 7 * 86_400_000;
 const ROWS_PER_ROOM_CHECK = 1_000;
 const STORED_TIMEOUT_MS = 120_000;
 const RETRY_MS = 5 * 60_000;
+const FILES_PER_BATCH = 20;
 
 type HistoryWriter = ImportWriter &
   Pick<
@@ -263,32 +264,76 @@ export async function loadBackupHistory(
 ): Promise<number | null> {
   const loaded = new Set(deps.loaded);
   let rows = 0;
-  for (const file of deps.files) {
-    if (loaded.has(file.name)) continue;
+  for (const batch of batches(deps.files.filter((f) => !loaded.has(f.name)))) {
     deps.progress(loaded.size, deps.files.length);
     for (;;) {
       if (!deps.active()) return null;
       try {
-        rows += await loadFile(deps, file);
+        rows += await loadBatch(deps, batch);
         break;
       } catch (err) {
         if (!deps.active()) return null;
-        const message = err instanceof Error ? err.message : String(err);
-        if (err instanceof UnreadableFile) {
-          deps.error(`${file.name} from the backup is left out: ${message}`);
-          break;
-        }
-        deps.error(`Loading ${file.name} from the backup failed: ${message}`);
+        deps.error(
+          `Loading ${batch[0].name} and later files from the backup failed: ${messageOf(err)}`,
+        );
         await new Promise((resolve) =>
           setTimeout(resolve, deps.retryMs ?? RETRY_MS),
         );
       }
     }
     if (!deps.active()) return null;
-    loaded.add(file.name);
+    for (const file of batch) loaded.add(file.name);
     await deps.save([...loaded]);
   }
   return rows;
+}
+
+// Files of one table that are confirmed together. Each confirmation waits for
+// the writer's next flush, seconds that a year of small weeks would add up.
+function batches(files: readonly BackupHistoryFile[]): BackupHistoryFile[][] {
+  const result: BackupHistoryFile[][] = [];
+  for (const file of files) {
+    const current = result.at(-1);
+    if (
+      current &&
+      current[0].table === file.table &&
+      current.length < FILES_PER_BATCH
+    ) {
+      current.push(file);
+    } else {
+      result.push([file]);
+    }
+  }
+  return result;
+}
+
+async function loadBatch(
+  deps: BackupHistoryDeps,
+  batch: readonly BackupHistoryFile[],
+): Promise<number> {
+  const gate = new WriterGate(deps.writer);
+  let written = 0;
+  let last: Row | null = null;
+  for (const source of batch) {
+    try {
+      const result = await loadFile(deps, gate, source);
+      written += result.written;
+      last = result.last ?? last;
+    } catch (err) {
+      if (!(err instanceof UnreadableFile)) throw err;
+      deps.error(`${source.name} from the backup is left out: ${err.message}`);
+    }
+    if (!deps.active()) return written;
+  }
+  if (last !== null) {
+    await gate.settled();
+    await waitForRow(deps, batch[0].table, last);
+  }
+  return written;
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 class UnreadableFile extends Error {}
@@ -297,17 +342,17 @@ async function readable<T>(read: Promise<T>): Promise<T> {
   try {
     return await read;
   } catch (err) {
-    throw new UnreadableFile(err instanceof Error ? err.message : String(err));
+    throw new UnreadableFile(messageOf(err));
   }
 }
 
 async function loadFile(
   deps: BackupHistoryDeps,
+  gate: WriterGate,
   source: BackupHistoryFile,
-): Promise<number> {
+): Promise<{ written: number; last: Row | null }> {
   const file = await readable(asyncBufferFromFile(source.path));
   const metadata = await readable(parquetMetadataAsync(file));
-  const gate = new WriterGate(deps.writer);
   let written = 0;
   let last: Row | null = null;
   let rowStart = 0;
@@ -333,20 +378,16 @@ async function loadFile(
         written++;
       }
       if (i % ROWS_PER_ROOM_CHECK === 0) {
-        if (!deps.active()) return written;
+        if (!deps.active()) return { written, last };
         await gate.room();
       }
     }
   }
-  if (last !== null) {
-    await gate.settled();
-    await waitForRow(deps, source.table, last);
-  }
-  return written;
+  return { written, last };
 }
 
 // QuestDB applies a table's rows in order, so once the last one can be read,
-// all of the file is stored and it may be marked as loaded. Looked up by its
+// all of the batch is stored and it may be marked as loaded. Looked up by its
 // whole dedup key: other rows can share its time.
 async function waitForRow(
   deps: BackupHistoryDeps,
