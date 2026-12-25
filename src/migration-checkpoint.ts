@@ -150,26 +150,8 @@ export class FileCheckpointStore implements CheckpointStore {
     }
   }
 
-  /**
-   * Written beside the target, synced, and renamed over it, so a crash or a
-   * power cut leaves either the previous checkpoint or the new one — never a
-   * truncated one. The directory is synced too, so the rename itself is on
-   * disk; where a directory cannot be opened for that, the rename is left to
-   * the file system's own ordering.
-   */
-  async save(checkpoint: MigrationCheckpoint): Promise<void> {
-    const dir = path.dirname(this.file);
-    await mkdir(dir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    const fh = await open(tmp, "w");
-    try {
-      await fh.writeFile(JSON.stringify(checkpoint), "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await rename(tmp, this.file);
-    await syncDirectory(dir);
+  save(checkpoint: MigrationCheckpoint): Promise<void> {
+    return writeFileSynced(this.file, JSON.stringify(checkpoint));
   }
 
   /** Synced like a save: a cleared checkpoint must not come back after a power cut. */
@@ -177,6 +159,31 @@ export class FileCheckpointStore implements CheckpointStore {
     await rm(this.file, { force: true });
     await syncDirectory(path.dirname(this.file));
   }
+}
+
+/**
+ * Written beside the target, synced, and renamed over it, so a crash or a
+ * power cut leaves either the previous content or the new one — never a
+ * truncated one. The directory is synced too, so the rename itself is on
+ * disk; where a directory cannot be opened for that, the rename is left to
+ * the file system's own ordering.
+ */
+export async function writeFileSynced(
+  file: string,
+  content: string,
+): Promise<void> {
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true });
+  const tmp = `${file}.tmp`;
+  const fh = await open(tmp, "w");
+  try {
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await rename(tmp, file);
+  await syncDirectory(dir);
 }
 
 /**

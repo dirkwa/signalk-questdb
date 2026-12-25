@@ -405,7 +405,7 @@ export class GpxImport {
   }
 }
 
-type ImportWriter = Pick<
+export type ImportWriter = Pick<
   ILPWriter,
   "pendingLines" | "enqueuedLineCount" | "settledLineCount" | "droppedLineCount"
 >;

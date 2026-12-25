@@ -26,6 +26,9 @@ export class ExportError extends Error {
 export interface FullExportDeps {
   tables: readonly string[];
   connected(): boolean;
+  // While the history of a restored backup is being loaded: an export of the
+  // half-filled tables would replace the very files it is loaded from.
+  loadingHistory(): boolean;
   // QuestDB's /exp URL for the query, with the configured compression.
   exportUrl(sql: string): URL;
   // While QuestDB streams an export its one worker is busy, so the
@@ -36,8 +39,14 @@ export interface FullExportDeps {
   timeoutMs?: number;
 }
 
-function connectedOrThrow(deps: FullExportDeps): void {
+export function readyOrThrow(deps: FullExportDeps): void {
   if (!deps.connected()) throw new ExportError(503, "QuestDB not connected");
+  if (deps.loadingHistory()) {
+    throw new ExportError(
+      503,
+      "The history from a backup is still being loaded",
+    );
+  }
 }
 
 /**
@@ -52,7 +61,7 @@ export async function openTableExport(
   to: string | undefined,
   signal?: AbortSignal,
 ): Promise<Readable> {
-  connectedOrThrow(deps);
+  readyOrThrow(deps);
   if (!deps.tables.includes(table)) {
     throw new ExportError(404, `Unknown table: ${table}`);
   }
@@ -128,7 +137,7 @@ export function backupExportOffer(deps: FullExportDeps): BackupExportOffer {
     pluginId: PLUGIN_ID,
     getJson: async (path) => {
       if (path.length !== 1 || path[0] !== "tables") throw unknownPath(path);
-      connectedOrThrow(deps);
+      readyOrThrow(deps);
       return { tables: [...deps.tables] };
     },
     getStream: async (path, { signal, query }) => {

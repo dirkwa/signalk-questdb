@@ -177,3 +177,20 @@ outlive retention needs them too.
   bugs in the caller.
 - Format and compression follow the plugin's compression setting (LZ4_RAW or
   ZSTD), the same as `/export`.
+
+### Getting the history back
+
+signalk-backup keeps these exports in the backup, but not QuestDB's own data
+directory. After a full restore on a new computer the plugin therefore starts
+with an empty database and the export files next to it. It then loads them by
+itself, in the background, while new values are recorded as usual. The plugin's
+status line shows how far it is, and a restart carries on where it stopped.
+
+- Only an empty database is filled. If signalk-questdb has already recorded on
+  the new computer, nothing is loaded: restore the backup before you install it.
+- Until everything is loaded, the plugin offers no export, so signalk-backup
+  keeps the restored files. Its backup of the other files goes on.
+- Weeks older than **Retention** are left out; the archive tables are loaded in
+  full.
+- After you delete everything with **Remove container & all data**, exports made before
+  that stay out.

@@ -39,6 +39,7 @@ function harness(
     deps: {
       tables: ["signalk", "signalk_str"],
       connected: () => true,
+      loadingHistory: () => false,
       exportUrl: (sql) => {
         const url = new URL("http://questdb.invalid/exp");
         url.searchParams.set("query", sql);
