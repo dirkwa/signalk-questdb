@@ -54,8 +54,8 @@ import {
   BACKUP_EXPORT_PROPERTY,
   ExportError,
   backupExportOffer,
+  listTables,
   openTableExport,
-  readyOrThrow,
   type FullExportDeps,
 } from "./full-export.js";
 import { detectInflux, validateInfluxUrl } from "./influx-detect.js";
@@ -572,6 +572,9 @@ export default (app: App) => {
     tables: FULL_EXPORT_TABLES,
     connected: () => queryClient !== null,
     loadingHistory: () => backupHistoryPending,
+    query: (sql) =>
+      queryClient?.exec(sql) ??
+      Promise.reject(new Error("QuestDB not connected")),
     exportUrl: (sql) => {
       const url = new URL("/exp", questdbHttpBaseUrl());
       url.searchParams.set("query", sql);
@@ -4340,17 +4343,15 @@ export default (app: App) => {
       // List the tables a backup-style "full export" caller should pull.
       // The allowlist (FULL_EXPORT_TABLES) is module-level so both this
       // listing and the per-table export below stay in sync.
-      router.get("/api/full-export/tables", (_req, res) => {
+      router.get("/api/full-export/tables", async (_req, res) => {
         try {
-          readyOrThrow(fullExportDeps);
+          res.json(await listTables(fullExportDeps));
         } catch (err) {
           const status = err instanceof ExportError ? err.status : 500;
           res.status(status).json({
             error: err instanceof Error ? err.message : String(err),
           });
-          return;
         }
-        res.json({ tables: FULL_EXPORT_TABLES });
       });
 
       // Full-content export: stream EVERY row of one table as Parquet.
