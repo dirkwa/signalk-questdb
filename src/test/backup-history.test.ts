@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { copyFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -38,6 +39,7 @@ function fakeWriter(rows: Written[]): BackupHistoryDeps["writer"] {
     enqueuedLineCount: 0,
     settledLineCount: 0,
     droppedLineCount: 0,
+    atCapacity: false,
     writeAtNanos: (p, context, value, tsNanos, source, table = "signalk") => {
       rows.push({ table, tsNanos, values: [p, context, value, source] });
     },
@@ -375,6 +377,47 @@ describe("loadBackupHistory", () => {
     assert.equal(await loadBackupHistory(h.deps), 2);
     assert.equal(h.errors.length, 1);
     assert.match(h.errors[0], /damaged\.parquet from the backup is left out/);
+  });
+
+  it("tries again a file the file system refuses for a moment", async () => {
+    const late = path.join(root, "late.parquet");
+    const h = harness({
+      files: [{ table: "signalk", name: "late.parquet", path: late }],
+      error: (message) => {
+        h.errors.push(message);
+        copyFileSync(path.join(FIXTURES, "signalk.parquet"), late);
+      },
+    });
+    assert.equal(await loadBackupHistory(h.deps), 2);
+    assert.equal(h.errors.length, 1);
+    assert.match(h.errors[0], /ENOENT/);
+  });
+
+  it("writes no row after one the writer had to drop", async () => {
+    const rows: Written[] = [];
+    let dropped = 0;
+    const writer = fakeWriter(rows);
+    const h = harness({
+      files: [fixture("signalk")],
+      writer: Object.defineProperty(
+        {
+          ...writer,
+          writeAtNanos: (...args: Parameters<typeof writer.writeAtNanos>) => {
+            writer.writeAtNanos(...args);
+            if (rows.length === 1) dropped = 1;
+          },
+        },
+        "droppedLineCount",
+        { get: () => dropped },
+      ),
+    });
+    assert.equal(await loadBackupHistory(h.deps), 2);
+    assert.match(h.errors[0], /dropped 1 lines/);
+    // The first row, then both of them on the second try.
+    assert.deepEqual(
+      rows.map((r) => r.tsNanos % 10_000n),
+      [1000n, 1000n, 2000n],
+    );
   });
 
   it("tries a file again until QuestDB has stored it", async () => {

@@ -35,7 +35,10 @@ const FILES_PER_BATCH = 20;
 type HistoryWriter = ImportWriter &
   Pick<
     ILPWriter,
-    "writeAtNanos" | "writeStringAtNanos" | "writePositionAtNanos"
+    | "atCapacity"
+    | "writeAtNanos"
+    | "writeStringAtNanos"
+    | "writePositionAtNanos"
   >;
 type Row = Record<string, unknown> & { ts: bigint };
 
@@ -338,10 +341,13 @@ function messageOf(err: unknown): string {
 
 class UnreadableFile extends Error {}
 
+// A read the file system refused may work the next time; what cannot be
+// decoded never will.
 async function readable<T>(read: Promise<T>): Promise<T> {
   try {
     return await read;
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== undefined) throw err;
     throw new UnreadableFile(messageOf(err));
   }
 }
@@ -373,13 +379,16 @@ async function loadFile(
     )) as Row[];
     rowStart = rowEnd;
     for (const [i, row] of rows.entries()) {
+      if (i % ROWS_PER_ROOM_CHECK === 0 || deps.writer.atCapacity) {
+        if (!deps.active()) return { written, last };
+        await gate.room();
+      }
+      // Never past a dropped line: a retry takes the last row's presence as
+      // proof that all rows before it are stored.
+      gate.checkDrops();
       if (WRITE_ROW[source.table](deps.writer, row)) {
         last = row;
         written++;
-      }
-      if (i % ROWS_PER_ROOM_CHECK === 0) {
-        if (!deps.active()) return { written, last };
-        await gate.room();
       }
     }
   }

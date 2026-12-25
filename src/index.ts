@@ -107,6 +107,7 @@ import {
   backupHistoryFiles,
   isDatabaseEmpty,
   loadBackupHistory,
+  type BackupHistoryFile,
 } from "./backup-history.js";
 import {
   QUESTDB_INTERNAL_HTTP_PORT,
@@ -1492,16 +1493,9 @@ export default (app: App) => {
     // the wrong (`timestamp`, not `ts`) schema; heal it before the writer can
     // ingest into the broken shape.
     await healSchemaTables();
-    // Asked before the recorder writes its first row; null when QuestDB did not
-    // say.
-    const databaseWasEmpty = await isDatabaseEmpty(queryClient).catch(
-      (err: unknown) => {
-        app.debug(
-          `Emptiness check failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        return null;
-      },
-    );
+    // Decided and saved before the recorder writes its first row, after which
+    // the database is no longer empty.
+    const historyToLoad = await planBackupHistory(config, queryClient, signal);
 
     // Reads add the archive only where it covers the asked range, so its span
     // must be known before a provider answers anything. If it cannot be read
@@ -2023,7 +2017,11 @@ export default (app: App) => {
     // reads pluginRunning and everything before this point can still throw
     // and abandon the start.
     //
-    void loadHistoryFromBackup(config, queryClient, writer, databaseWasEmpty);
+    if (historyToLoad) {
+      void loadHistoryFromBackup(historyToLoad, queryClient, writer);
+    } else {
+      backupHistoryPending = false;
+    }
 
     // Live deltas keep arriving while the (slow, whole-table) restore query
     // runs, and some arrived before the recorder subscribed. The restore
@@ -2096,18 +2094,44 @@ export default (app: App) => {
       `${app.getDataDirPath()}.backup-history-state.json`,
     ));
 
+  interface BackupHistoryPlan {
+    files: BackupHistoryFile[];
+    loaded: string[];
+    purgedAt?: string;
+  }
+
   // A full restore with signalk-backup puts its export files back, not the
   // database. An empty database next to such files is a new computer, or one
-  // whose data was lost: load them.
-  async function loadHistoryFromBackup(
+  // whose data was lost: load them. A failure here fails the start, because
+  // recording into the empty database would hide that there is history to load.
+  async function planBackupHistory(
     config: Config,
     client: QueryClient,
+    signal: AbortSignal,
+  ): Promise<BackupHistoryPlan | null> {
+    const store = backupHistoryState();
+    const { purgedAt, loaded } = await store.load();
+    const files = await backupHistoryFiles(app.getDataDirPath(), {
+      purgedAt,
+      retentionDays: config.retentionDays,
+    });
+    if (files.length === 0) return null;
+    const empty = await isDatabaseEmpty(client);
+    if (!empty && loaded === undefined) return null;
+    const plan = { files, loaded: empty ? [] : (loaded ?? []), purgedAt };
+    await store.save({ purgedAt, loaded: plan.loaded }, () => !signal.aborted);
+    return plan;
+  }
+
+  async function loadHistoryFromBackup(
+    { files, loaded, purgedAt }: BackupHistoryPlan,
+    client: QueryClient,
     target: ILPWriter,
-    databaseWasEmpty: boolean | null,
   ): Promise<void> {
     const generation = lifecycleGeneration;
     const active = () => lifecycleGeneration === generation;
     const publish = (summary: string | null) => {
+      if (!active()) return;
       backupHistorySummary = summary;
       if (questdbEndpoints) {
         const { host, port } = questdbEndpoints.ilp;
@@ -2116,37 +2140,23 @@ export default (app: App) => {
     };
     try {
       const store = backupHistoryState();
-      const { purgedAt, loaded } = await store.load();
-      const files = await backupHistoryFiles(app.getDataDirPath(), {
-        purgedAt,
-        retentionDays: config.retentionDays,
+      const rows = await loadBackupHistory({
+        queryClient: client,
+        writer: target,
+        files,
+        loaded,
+        save: (names) => store.save({ purgedAt, loaded: names }, active),
+        active,
+        progress: (done, total) =>
+          publish(`loading history from a backup (${done} of ${total} files)`),
+        error: (message) => app.error(message),
       });
-      if (files.length > 0 && databaseWasEmpty === null) {
-        throw new Error("cannot tell whether the database is empty");
-      }
-      if (files.length > 0 && (databaseWasEmpty || loaded !== undefined)) {
-        const alreadyLoaded = databaseWasEmpty ? [] : (loaded ?? []);
-        await store.save({ purgedAt, loaded: alreadyLoaded }, active);
-        const rows = await loadBackupHistory({
-          queryClient: client,
-          writer: target,
-          files,
-          loaded: alreadyLoaded,
-          save: (names) => store.save({ purgedAt, loaded: names }, active),
-          active,
-          progress: (done, total) =>
-            publish(
-              `loading history from a backup (${done} of ${total} files)`,
-            ),
-          error: (message) => app.error(message),
-        });
-        if (rows === null) return;
-        await store.save({ purgedAt }, active);
-        await archiveSpans?.refresh();
-        if (!active()) return;
-        publish(rows > 0 ? `loaded ${rows} rows from a backup` : null);
-      }
-      if (active()) backupHistoryPending = false;
+      if (rows === null) return;
+      await store.save({ purgedAt }, active);
+      await archiveSpans?.refresh();
+      if (!active()) return;
+      backupHistoryPending = false;
+      publish(rows > 0 ? `loaded ${rows} rows from a backup` : null);
     } catch (err) {
       if (!active()) return;
       // Still pending: an export now would replace files not loaded yet.
@@ -3962,6 +3972,12 @@ export default (app: App) => {
         if (legacyCleanupRunning) {
           res.status(409).json({
             error: "The string table is being rebuilt; try again in a moment",
+          } satisfies MigrationStatusResponse);
+          return;
+        }
+        if (backupHistoryPending) {
+          res.status(409).json({
+            error: BACKUP_HISTORY_BUSY,
           } satisfies MigrationStatusResponse);
           return;
         }

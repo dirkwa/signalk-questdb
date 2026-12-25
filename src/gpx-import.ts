@@ -468,7 +468,7 @@ export class WriterGate {
     }
   }
 
-  private checkDrops(): void {
+  checkDrops(): void {
     const dropped = this.writer.droppedLineCount - this.droppedAtStart;
     if (dropped > 0) {
       throw new Error(
