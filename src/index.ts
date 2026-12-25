@@ -2125,11 +2125,15 @@ export default (app: App) => {
     if (files.length === 0) return null;
     const empty = await isDatabaseEmpty(client);
     if (!empty && loaded === undefined) return null;
+    const alreadyLoaded = empty ? [] : (loaded ?? []);
     const plan = {
       files,
-      loaded: empty ? [] : (loaded ?? []),
+      loaded: alreadyLoaded,
       purgedAt,
-      withoutDedup: await tablesWithoutDedup(client, files),
+      withoutDedup: await tablesWithoutDedup(
+        client,
+        files.filter((f) => !alreadyLoaded.includes(f.name)),
+      ),
     };
     await store.save({ purgedAt, loaded: plan.loaded }, () => !signal.aborted);
     return plan;
