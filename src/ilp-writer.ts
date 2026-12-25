@@ -361,10 +361,11 @@ export class ILPWriter {
     value: number,
     tsNanos: bigint,
     source?: string,
+    table: "signalk" | "signalk_archive" = "signalk",
   ): void {
     const sourceTag = source ? `,source=${escapeTag(source)}` : "";
     this.enqueue(
-      `signalk,path=${escapeTag(path)},context=${escapeTag(context)}${sourceTag} value=${value} ${tsNanos}\n`,
+      `${table},path=${escapeTag(path)},context=${escapeTag(context)}${sourceTag} value=${value} ${tsNanos}\n`,
       tsNanos,
     );
   }

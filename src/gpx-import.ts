@@ -405,7 +405,7 @@ export class GpxImport {
   }
 }
 
-type ImportWriter = Pick<
+export type ImportWriter = Pick<
   ILPWriter,
   "pendingLines" | "enqueuedLineCount" | "settledLineCount" | "droppedLineCount"
 >;
@@ -468,7 +468,7 @@ export class WriterGate {
     }
   }
 
-  private checkDrops(): void {
+  checkDrops(): void {
     const dropped = this.writer.droppedLineCount - this.droppedAtStart;
     if (dropped > 0) {
       throw new Error(

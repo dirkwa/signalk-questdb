@@ -55,6 +55,7 @@ import {
   ExportError,
   backupExportOffer,
   openTableExport,
+  readyOrThrow,
   type FullExportDeps,
 } from "./full-export.js";
 import { detectInflux, validateInfluxUrl } from "./influx-detect.js";
@@ -101,6 +102,13 @@ import {
 import { QuestdbWatchdog, questdbErrorLines } from "./questdb-watchdog.js";
 import { WatchdogChecks } from "./watchdog-checks.js";
 import { drained } from "./drained.js";
+import {
+  BackupHistoryStateFile,
+  backupHistoryFiles,
+  isDatabaseEmpty,
+  loadBackupHistory,
+  type BackupHistoryFile,
+} from "./backup-history.js";
 import {
   QUESTDB_INTERNAL_HTTP_PORT,
   QUESTDB_INTERNAL_ILP_PORT,
@@ -190,6 +198,8 @@ const FULL_EXPORT_TABLES = [
   ARCHIVE_TABLES.signalk,
   ARCHIVE_TABLES.signalk_position,
 ] as const;
+const BACKUP_HISTORY_BUSY =
+  "The history from a backup is being loaded; try again when it is done";
 const FULL_EXPORT_TABLE_SET: ReadonlySet<string> = new Set(FULL_EXPORT_TABLES);
 
 // Healthcheck for the QuestDB container. The `questdb/questdb` image ships no
@@ -395,6 +405,10 @@ export default (app: App) => {
   // app.debug() line, invisible unless DEBUG is set — so a user had no way to
   // tell whether a feature whose entire point is "did it repopulate?" had run.
   let restoreSummary: string | null = null;
+  // From the start of a run until the history a restored backup left on disk
+  // is in QuestDB, or is known not to be there.
+  let backupHistoryPending = false;
+  let backupHistorySummary: string | null = null;
   // Structured form of the same result, served on /api/status. The status
   // string above is kept because it is correct and will start working if
   // Signal K's plugin.id/plugin.name status mismatch is ever fixed, but the
@@ -403,7 +417,8 @@ export default (app: App) => {
 
   const recordingStatus = (host: string, port: number): string =>
     `Recording to QuestDB at ${host}:${port}` +
-    (restoreSummary ? ` — ${restoreSummary}` : "");
+    (restoreSummary ? ` — ${restoreSummary}` : "") +
+    (backupHistorySummary ? ` — ${backupHistorySummary}` : "");
 
   // True while a writer/WAL failure is on the status line. Signal K keeps ONE
   // status entry per plugin, so publishing "Recording…" over an active error
@@ -556,6 +571,7 @@ export default (app: App) => {
   const fullExportDeps: FullExportDeps = {
     tables: FULL_EXPORT_TABLES,
     connected: () => queryClient !== null,
+    loadingHistory: () => backupHistoryPending,
     exportUrl: (sql) => {
       const url = new URL("/exp", questdbHttpBaseUrl());
       url.searchParams.set("query", sql);
@@ -1245,6 +1261,7 @@ export default (app: App) => {
     // Not running until THIS start completes — a restart that reuses the
     // slot must not leave a stale true from the previous run.
     pluginRunning = false;
+    backupHistoryPending = true;
     // Older saved configs miss keys added since (pathFilter, samplingRates);
     // the per-delta pipeline dereferences them per delta, so normalize once
     // at the boundary.
@@ -1476,6 +1493,9 @@ export default (app: App) => {
     // the wrong (`timestamp`, not `ts`) schema; heal it before the writer can
     // ingest into the broken shape.
     await healSchemaTables();
+    // Decided and saved before the recorder writes its first row, after which
+    // the database is no longer empty.
+    const historyToLoad = await planBackupHistory(config, queryClient, signal);
 
     // Reads add the archive only where it covers the asked range, so its span
     // must be known before a provider answers anything. If it cannot be read
@@ -1997,6 +2017,13 @@ export default (app: App) => {
     // reads pluginRunning and everything before this point can still throw
     // and abandon the start.
     //
+    // A stop during the awaits above has ended this start.
+    if (historyToLoad && !signal.aborted) {
+      void loadHistoryFromBackup(historyToLoad, queryClient, writer);
+    } else if (!historyToLoad) {
+      backupHistoryPending = false;
+    }
+
     // Live deltas keep arriving while the (slow, whole-table) restore query
     // runs, and some arrived before the recorder subscribed. The restore
     // reads the model and leaves alone whatever it already holds, so neither
@@ -2060,6 +2087,88 @@ export default (app: App) => {
     }
   }
 
+  // Beside the data directory for the same reason as the import checkpoint.
+  // One instance, so that saves from a load and a purge take turns.
+  let backupHistoryStore: BackupHistoryStateFile | null = null;
+  const backupHistoryState = () =>
+    (backupHistoryStore ??= new BackupHistoryStateFile(
+      `${app.getDataDirPath()}.backup-history-state.json`,
+    ));
+
+  interface BackupHistoryPlan {
+    files: BackupHistoryFile[];
+    loaded: string[];
+    purgedAt?: string;
+  }
+
+  // A full restore with signalk-backup puts its export files back, not the
+  // database. An empty database next to such files is a new computer, or one
+  // whose data was lost: load them. A failure here fails the start, because
+  // recording into the empty database would hide that there is history to load.
+  async function planBackupHistory(
+    config: Config,
+    client: QueryClient,
+    signal: AbortSignal,
+  ): Promise<BackupHistoryPlan | null> {
+    const store = backupHistoryState();
+    const { purgedAt, loaded } = await store.load();
+    const files = await backupHistoryFiles(app.getDataDirPath(), {
+      purgedAt,
+      retentionDays: config.retentionDays,
+    });
+    if (files.length === 0) return null;
+    const empty = await isDatabaseEmpty(client);
+    if (!empty && loaded === undefined) return null;
+    const plan = { files, loaded: empty ? [] : (loaded ?? []), purgedAt };
+    await store.save({ purgedAt, loaded: plan.loaded }, () => !signal.aborted);
+    return plan;
+  }
+
+  async function loadHistoryFromBackup(
+    { files, loaded, purgedAt }: BackupHistoryPlan,
+    client: QueryClient,
+    target: ILPWriter,
+  ): Promise<void> {
+    const generation = lifecycleGeneration;
+    const active = () => lifecycleGeneration === generation;
+    // Kept short: the dashboard cuts a status off after 80 characters.
+    const publish = (summary: string | null) => {
+      if (!active()) return;
+      backupHistorySummary = summary;
+      if (questdbEndpoints) {
+        const { host, port } = questdbEndpoints.ilp;
+        publishRecordingStatus(host, port);
+      }
+    };
+    try {
+      const store = backupHistoryState();
+      const rows = await loadBackupHistory({
+        queryClient: client,
+        writer: target,
+        files,
+        loaded,
+        save: (names) => store.save({ purgedAt, loaded: names }, active),
+        active,
+        progress: (done, total) =>
+          publish(`restoring history (${done}/${total})`),
+        error: (message) => app.error(message),
+      });
+      if (rows === null) return;
+      await store.save({ purgedAt }, active);
+      await archiveSpans?.refresh();
+      if (!active()) return;
+      backupHistoryPending = false;
+      publish(rows > 0 ? `restored ${rows} rows` : null);
+    } catch (err) {
+      if (!active()) return;
+      // Still pending: an export now would replace files not loaded yet.
+      publish("history not restored, restart to retry");
+      app.error(
+        `Loading history from a backup failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   // Public entry: serialize startup behind the lifecycle lock so a purge or
   // update can't interleave with it. The generation is captured at enqueue: a
   // stop()/purge landing while this start is still queued invalidates it
@@ -2116,6 +2225,7 @@ export default (app: App) => {
       // restore count from the previous run.
       restoreSummary = null;
       restoreStatus = null;
+      backupHistorySummary = null;
       // Same reason: a path that is unstorable under this config may not be
       // under the next, so the count must not carry across a restart.
       unstorable.clear();
@@ -3052,6 +3162,12 @@ export default (app: App) => {
             queryClient = null;
 
             app.setPluginStatus("Removing QuestDB container and data...");
+            // Deleted on purpose, so the next start must not load it again from
+            // the export files signalk-backup keeps. Saved first: if it cannot
+            // be, nothing is deleted.
+            await backupHistoryState().save({
+              purgedAt: new Date().toISOString(),
+            });
             try {
               if (mount.wipe === "runtime") {
                 await containers.removeManagedData!(
@@ -3484,6 +3600,10 @@ export default (app: App) => {
         // The rebuild carries over everything written during its copy, from
         // the oldest line's time on: a GPX line from years back would make
         // that years of rows.
+        if (backupHistoryPending) {
+          importReply(res, 409, { error: BACKUP_HISTORY_BUSY });
+          return;
+        }
         if (legacyCleanupRunning) {
           importReply(res, 409, {
             error: "The string table is being rebuilt; import after it ends",
@@ -3601,6 +3721,12 @@ export default (app: App) => {
         if (legacyCleanupRunning) {
           res.status(409).json({
             error: "The string table is being rebuilt; try again in a moment",
+          } satisfies MigrationStatusResponse);
+          return;
+        }
+        if (backupHistoryPending) {
+          res.status(409).json({
+            error: BACKUP_HISTORY_BUSY,
           } satisfies MigrationStatusResponse);
           return;
         }
@@ -3852,6 +3978,12 @@ export default (app: App) => {
           } satisfies MigrationStatusResponse);
           return;
         }
+        if (backupHistoryPending) {
+          res.status(409).json({
+            error: BACKUP_HISTORY_BUSY,
+          } satisfies MigrationStatusResponse);
+          return;
+        }
         if (gpxImports.active) {
           res.status(409).json({
             error: "A GPX import is running; migrate after it ends",
@@ -3970,6 +4102,13 @@ export default (app: App) => {
         if (gpxImports.active) {
           res.status(409).json({
             error: "A GPX import is running; wait for it or abort it first",
+            rows: 0,
+          } satisfies LegacyImportRowsResponse);
+          return;
+        }
+        if (backupHistoryPending) {
+          res.status(409).json({
+            error: BACKUP_HISTORY_BUSY,
             rows: 0,
           } satisfies LegacyImportRowsResponse);
           return;
@@ -4202,8 +4341,13 @@ export default (app: App) => {
       // The allowlist (FULL_EXPORT_TABLES) is module-level so both this
       // listing and the per-table export below stay in sync.
       router.get("/api/full-export/tables", (_req, res) => {
-        if (!queryClient) {
-          res.status(503).json({ error: "QuestDB not connected" });
+        try {
+          readyOrThrow(fullExportDeps);
+        } catch (err) {
+          const status = err instanceof ExportError ? err.status : 500;
+          res.status(status).json({
+            error: err instanceof Error ? err.message : String(err),
+          });
           return;
         }
         res.json({ tables: FULL_EXPORT_TABLES });

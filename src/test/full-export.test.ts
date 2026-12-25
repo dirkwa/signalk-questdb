@@ -39,6 +39,7 @@ function harness(
     deps: {
       tables: ["signalk", "signalk_str"],
       connected: () => true,
+      loadingHistory: () => false,
       exportUrl: (sql) => {
         const url = new URL("http://questdb.invalid/exp");
         url.searchParams.set("query", sql);
@@ -247,6 +248,17 @@ describe("backup export offer", () => {
       tables: ["signalk", "signalk_str"],
     });
     await assert.rejects(offer.getJson(["signalk"]), /unknown export path/);
+  });
+
+  it("refuses to list or export while the history of a backup is loading", async () => {
+    const h = harness(bytes("PAR1"), { loadingHistory: () => true });
+    const offer = backupExportOffer(h.deps);
+    await rejectsWith(offer.getJson(["tables"]), 503);
+    await rejectsWith(
+      offer.getStream(["signalk"], { signal: AbortSignal.timeout(5000) }),
+      503,
+    );
+    assert.equal(h.urls.length, 0);
   });
 
   it("refuses to list while QuestDB is not connected", async () => {
