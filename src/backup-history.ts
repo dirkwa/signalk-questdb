@@ -267,7 +267,9 @@ export async function loadBackupHistory(
   const loaded = new Set(deps.loaded);
   let rows = 0;
   for (const batch of batches(deps.files.filter((f) => !loaded.has(f.name)))) {
-    deps.progress(loaded.size, deps.files.length);
+    // Retention can have dropped a loaded file from the plan since.
+    const done = deps.files.filter((f) => loaded.has(f.name)).length;
+    deps.progress(done, deps.files.length);
     for (;;) {
       if (!deps.active()) return null;
       try {

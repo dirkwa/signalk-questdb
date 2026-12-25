@@ -352,6 +352,17 @@ describe("loadBackupHistory", () => {
     ]);
   });
 
+  it("counts only the files of this load as progress", async () => {
+    const progress: string[] = [];
+    const h = harness({
+      files: [fixture("signalk"), fixture("signalk_position")],
+      loaded: ["dropped_1.parquet", "dropped_2.parquet", "signalk.parquet"],
+      progress: (done, total) => progress.push(`${done}/${total}`),
+    });
+    await loadBackupHistory(h.deps);
+    assert.deepEqual(progress, ["1/2"]);
+  });
+
   it("confirms the files of a table together, by their last row", async () => {
     const again = { ...fixture("signalk"), name: "signalk_2.parquet" };
     const h = harness({
