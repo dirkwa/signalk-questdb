@@ -69,7 +69,8 @@ export async function listTables(deps: FullExportDeps): Promise<TableList> {
     const ranges: TableList["ranges"] = {};
     for (const table of tables) {
       const { dataset } = await deps.query(
-        `SELECT minTimestamp, maxTimestamp FROM table_partitions('${table}') WHERE numRows > 0`,
+        `SELECT minTimestamp, maxTimestamp FROM table_partitions('${table}') ` +
+          `WHERE numRows > 0 AND minTimestamp IS NOT NULL AND maxTimestamp IS NOT NULL`,
       );
       ranges[table] = dataset.map(([from, to]) => [String(from), String(to)]);
     }
