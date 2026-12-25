@@ -2131,6 +2131,7 @@ export default (app: App) => {
   ): Promise<void> {
     const generation = lifecycleGeneration;
     const active = () => lifecycleGeneration === generation;
+    // Kept short: the dashboard cuts a status off after 80 characters.
     const publish = (summary: string | null) => {
       if (!active()) return;
       backupHistorySummary = summary;
@@ -2149,7 +2150,7 @@ export default (app: App) => {
         save: (names) => store.save({ purgedAt, loaded: names }, active),
         active,
         progress: (done, total) =>
-          publish(`loading history from a backup (${done} of ${total} files)`),
+          publish(`restoring history (${done}/${total})`),
         error: (message) => app.error(message),
       });
       if (rows === null) return;
@@ -2157,11 +2158,11 @@ export default (app: App) => {
       await archiveSpans?.refresh();
       if (!active()) return;
       backupHistoryPending = false;
-      publish(rows > 0 ? `loaded ${rows} rows from a backup` : null);
+      publish(rows > 0 ? `restored ${rows} rows` : null);
     } catch (err) {
       if (!active()) return;
       // Still pending: an export now would replace files not loaded yet.
-      publish("history from a backup not loaded, restart the plugin to retry");
+      publish("history not restored, restart to retry");
       app.error(
         `Loading history from a backup failed: ${err instanceof Error ? err.message : String(err)}`,
       );
