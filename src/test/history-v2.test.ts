@@ -444,6 +444,44 @@ describe("history-v2 aggregation method", () => {
     }
     assert.equal(captured.length, 0, "must reject before querying QuestDB");
   });
+
+  it("answers avg, as KIP asks for it, with average", async () => {
+    const captured: string[] = [];
+    const provider = createHistoryProviderV2(
+      {
+        exec: async (sql: string) => {
+          captured.push(sql);
+          return {
+            columns: [
+              { name: "ts", type: "TIMESTAMP" },
+              { name: "value", type: "DOUBLE" },
+            ],
+            dataset: [["2024-01-01T00:00:00.000000Z", 4.2]],
+            count: 1,
+            timestamp: 0,
+          };
+        },
+      } as any,
+      SELF_CONTEXT,
+    );
+
+    const { values, data } = await provider.getValues({
+      from: { toString: () => "2024-01-01T00:00:00Z" },
+      to: { toString: () => "2024-01-01T01:00:00Z" },
+      resolution: 60,
+      pathSpecs: [
+        {
+          path: "navigation.speedOverGround",
+          aggregate: "avg",
+          parameter: [],
+        },
+      ],
+    } as any);
+
+    assert.match(captured[0] ?? "", /avg\(value\)/);
+    assert.equal(values[0]?.method, "average");
+    assert.equal(data[0]?.[1], 4.2);
+  });
 });
 
 describe("history-v2 string-table fallback", () => {

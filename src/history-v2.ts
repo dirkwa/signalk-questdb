@@ -75,8 +75,16 @@ const AGGREGATE_METHODS: readonly AggregateMethod[] = [
 ];
 const KNOWN_AGGREGATES: ReadonlySet<string> = new Set(AGGREGATE_METHODS);
 
-function checkAggregate(spec: PathSpec): void {
-  if (KNOWN_AGGREGATES.has(spec.aggregate)) return;
+/** Names the History API does not define, but that clients send. */
+const AGGREGATE_ALIASES: ReadonlyMap<string, AggregateMethod> = new Map([
+  // KIP, for its widget history and to seed its data charts.
+  ["avg", "average"],
+]);
+
+function withKnownAggregate(spec: PathSpec): PathSpec {
+  if (KNOWN_AGGREGATES.has(spec.aggregate)) return spec;
+  const aggregate = AGGREGATE_ALIASES.get(spec.aggregate);
+  if (aggregate) return { ...spec, aggregate };
   throw new Error(
     `${spec.path}:${spec.aggregate} — unknown aggregation method; ` +
       `use one of ${AGGREGATE_METHODS.join(", ")}`,
@@ -1026,8 +1034,8 @@ export function createHistoryProviderV2(
     // Checked before any query runs, so a bad method or window fails the
     // request whole instead of after the columns ahead of it were already
     // read. An unknown method used to run as average under its own name.
-    for (const spec of query.pathSpecs) {
-      checkAggregate(spec);
+    const pathSpecs = query.pathSpecs.map(withKnownAggregate);
+    for (const spec of pathSpecs) {
       if (isMovingAverage(spec.aggregate)) movingAverageWindow(spec);
     }
 
@@ -1054,7 +1062,7 @@ export function createHistoryProviderV2(
     // the loop, the bucket budget and the row assembly all agree on how many
     // columns exist — the pre-#2817 code could assume one column per spec.
     const columns: PathSpec[] = [];
-    for (const spec of query.pathSpecs) {
+    for (const spec of pathSpecs) {
       if (!expandBySource || spec.sourceRef) {
         // An explicit sourceRef stays a FILTER and takes precedence over the
         // policy, per the upstream contract.
