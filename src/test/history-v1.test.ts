@@ -612,6 +612,60 @@ describe("history-v1 streamHistory pacing", () => {
       stop();
     }
   });
+
+  it("skips a long gap also when its empty windows are read fast", async () => {
+    // At a high rate the empty windows of the gap move the playback position
+    // past the gap, which must not leave the deltas after it unpaced.
+    const empty: unknown[][] = [];
+    const { written, stop } = streamPaced(
+      [
+        [row("2024-01-01T00:00:00.000000Z")],
+        ...Array.from({ length: 30 }, () => empty),
+        [
+          row("2024-01-01T00:31:00.000000Z"),
+          row("2024-01-01T00:31:10.000000Z"),
+        ],
+        [],
+      ],
+      1000,
+    );
+    try {
+      for (let i = 0; i < 31; i++) await advance(100);
+      assert.equal(
+        written.length,
+        2,
+        "the first delta after the gap is due now",
+      );
+      await advance(5);
+      assert.equal(written.length, 2, "the next one waits its 10 ms");
+      await advance(5);
+      assert.equal(written.length, 3);
+    } finally {
+      stop();
+    }
+  });
+
+  it("waits longer than the timer limit in pieces", async () => {
+    const { written, stop } = streamPaced(
+      [
+        [
+          row("2024-01-01T00:00:00.000000Z"),
+          row("2024-01-01T00:00:10.000000Z"),
+        ],
+        [],
+      ],
+      "0.000001",
+    );
+    try {
+      await advance(0);
+      await advance(2 ** 31);
+      assert.equal(written.length, 1, "10 s at this rate take 1e10 ms");
+      await advance(1e10);
+      assert.equal(written.length, 2);
+    } finally {
+      stop();
+    }
+  });
 });
 
 describe("parsePlaybackRate", () => {

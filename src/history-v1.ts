@@ -167,6 +167,8 @@ function decodeValue(row: Record<string, unknown>): unknown {
 // Gaps in the recording longer than this are skipped instead of waited out.
 const MAX_GAP_MS = 60_000;
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 // The server passes the query string's value through untouched, so a rate
 // arrives as the string "0.5" despite the provider interface's `number`.
 export function parsePlaybackRate(rate: unknown): number {
@@ -409,40 +411,42 @@ export function createHistoryProviderV1(
     // and measured against one fixed point, so waiting per delta does not
     // drift across windows.
     let clock: { dataAnchor: number; wallAnchor: number } | null = null;
-    const anchorAt = (ts: number) => {
-      clock = { dataAnchor: ts, wallAnchor: Date.now() };
-      return clock;
-    };
-    const dueIn = (ts: number): number => {
-      let current = clock ?? anchorAt(ts);
-      const ahead = ts - current.dataAnchor;
-      const playedSoFar = (Date.now() - current.wallAnchor) * playbackRate;
+    let lastRecorded: number | null = null;
+    const dueAt = (ts: number): number => {
       // A long stretch without recordings (a day at anchor, the recorder
       // off) is skipped, as empty windows always were, rather than replayed
-      // as silence.
-      if (ahead - playedSoFar > MAX_GAP_MS) current = anchorAt(ts);
-      return (
-        current.wallAnchor +
-        (ts - current.dataAnchor) / playbackRate -
-        Date.now()
-      );
+      // as silence. Judged on recorded time: the empty windows of a gap are
+      // read faster than real time, so the playback position says nothing
+      // about how long the gap was.
+      if (
+        clock === null ||
+        (lastRecorded !== null && ts - lastRecorded > MAX_GAP_MS)
+      ) {
+        clock = { dataAnchor: ts, wallAnchor: Date.now() };
+      }
+      lastRecorded = Math.max(lastRecorded ?? ts, ts);
+      return clock.wallAnchor + (ts - clock.dataAnchor) / playbackRate;
     };
 
     let paceTimer: ReturnType<typeof setTimeout> | null = null;
     let wakePace: (() => void) | null = null;
-    const pace = (delayMs: number) =>
+    const pace = (until: number) =>
       new Promise<void>((resolve) => {
-        if (delayMs <= 0 || stopped) {
-          resolve();
-          return;
-        }
-        wakePace = resolve;
-        paceTimer = setTimeout(() => {
-          paceTimer = null;
-          wakePace = null;
-          resolve();
-        }, delayMs);
-        paceTimer.unref?.();
+        const wait = () => {
+          const remaining = until - Date.now();
+          if (remaining <= 0 || stopped) {
+            paceTimer = null;
+            wakePace = null;
+            resolve();
+            return;
+          }
+          wakePace = resolve;
+          // Node fires a longer timeout after 1 ms, which a slow enough rate
+          // reaches, so a long wait is taken in pieces.
+          paceTimer = setTimeout(wait, Math.min(remaining, MAX_TIMER_MS));
+          paceTimer.unref?.();
+        };
+        wait();
       });
 
     // Vessel labels for this playback: last-known name per context,
@@ -497,7 +501,7 @@ export function createHistoryProviderV1(
         }
 
         for (const delta of deltas) {
-          await pace(dueIn(Date.parse(delta.updates[0].timestamp)));
+          await pace(dueAt(Date.parse(delta.updates[0].timestamp)));
           if (stopped) return;
 
           const resolvedContext =
