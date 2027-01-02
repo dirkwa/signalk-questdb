@@ -49,8 +49,9 @@ enter its host and ports.
 ### Make it the history provider
 
 Apps ask Signal K for history, and Signal K asks its default history provider.
-Choose this plugin once under **Data → Preferences → Default History
-Provider**; Signal K remembers the choice.
+Another plugin can be the default already: KIP, for example, provides history,
+too. Choose this plugin once under **Default History Provider**, at the top of
+**Apps & Plugins → Configuration**; Signal K remembers the choice.
 
 ## Everyday settings
 

@@ -44,9 +44,10 @@ rootless Podman.
 ## Default history provider
 
 Which registered provider answers `/signalk/v2/api/history/` is the operator's
-choice: pick it once under **Data → Preferences → Default History Provider**
-(server 2.31 or newer); the server persists it as `historyApi.defaultProvider`
-in `settings.json`, and it survives restarts and plugin load order. If no
+choice: pick it once under **Default History Provider**, at the top of
+**Apps & Plugins → Configuration** (server 2.31 or newer); the server persists
+it as `historyApi.defaultProvider` in `settings.json`, and it survives restarts
+and plugin load order. If no
 default is configured, the server uses whichever provider registers first.
 Versions 2.0.0 and earlier asked the server to make QuestDB the default on every
 start; that is gone as of 2.0.1 — it could silently override a default you had
