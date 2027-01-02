@@ -164,6 +164,16 @@ function decodeValue(row: Record<string, unknown>): unknown {
   }
 }
 
+// Gaps in the recording longer than this are skipped instead of waited out.
+const MAX_GAP_MS = 60_000;
+
+// The server passes the query string's value through untouched, so a rate
+// arrives as the string "0.5" despite the provider interface's `number`.
+export function parsePlaybackRate(rate: unknown): number {
+  const parsed = Number(rate);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
 function groupRowsIntoDeltas(rows: Record<string, unknown>[]): Delta[] {
   // Grouped by (ts, context, source): mixing two sources' rows into one
   // update would force a single $source label onto both, so each source
@@ -391,7 +401,49 @@ export function createHistoryProviderV1(
       chunkTimer.unref?.();
     };
     const startTime = validateTimestamp(options.startTime.toISOString());
-    const playbackRate = Math.max(1, options.playbackRate);
+    const playbackRate = parsePlaybackRate(options.playbackRate);
+
+    // The playback clock: a delta recorded at `ts` is due at
+    // wallAnchor + (ts - dataAnchor) / playbackRate. Anchored on the first
+    // delta, so a start time picked before the data begins does not wait,
+    // and measured against one fixed point, so waiting per delta does not
+    // drift across windows.
+    let clock: { dataAnchor: number; wallAnchor: number } | null = null;
+    const anchorAt = (ts: number) => {
+      clock = { dataAnchor: ts, wallAnchor: Date.now() };
+      return clock;
+    };
+    const dueIn = (ts: number): number => {
+      let current = clock ?? anchorAt(ts);
+      const ahead = ts - current.dataAnchor;
+      const playedSoFar = (Date.now() - current.wallAnchor) * playbackRate;
+      // A long stretch without recordings (a day at anchor, the recorder
+      // off) is skipped, as empty windows always were, rather than replayed
+      // as silence.
+      if (ahead - playedSoFar > MAX_GAP_MS) current = anchorAt(ts);
+      return (
+        current.wallAnchor +
+        (ts - current.dataAnchor) / playbackRate -
+        Date.now()
+      );
+    };
+
+    let paceTimer: ReturnType<typeof setTimeout> | null = null;
+    let wakePace: (() => void) | null = null;
+    const pace = (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        if (delayMs <= 0 || stopped) {
+          resolve();
+          return;
+        }
+        wakePace = resolve;
+        paceTimer = setTimeout(() => {
+          paceTimer = null;
+          wakePace = null;
+          resolve();
+        }, delayMs);
+        paceTimer.unref?.();
+      });
 
     // Vessel labels for this playback: last-known name per context,
     // injected once ahead of a context's first delta so consumers can
@@ -445,6 +497,7 @@ export function createHistoryProviderV1(
         }
 
         for (const delta of deltas) {
+          await pace(dueIn(Date.parse(delta.updates[0].timestamp)));
           if (stopped) return;
 
           const resolvedContext =
@@ -503,10 +556,11 @@ export function createHistoryProviderV1(
           return;
         }
 
+        // Every delta of this window has been sent at its time, so the next
+        // window is read right away and its deltas wait for their own.
         currentTime = chunkEnd;
-        const wallDelay = (CHUNK_SECONDS * 1000) / playbackRate;
         if (!stopped) {
-          scheduleChunk(wallDelay);
+          scheduleChunk(0);
         }
       } catch (err) {
         debug(
@@ -529,6 +583,12 @@ export function createHistoryProviderV1(
         clearTimeout(chunkTimer);
         chunkTimer = null;
       }
+      if (paceTimer) {
+        clearTimeout(paceTimer);
+        paceTimer = null;
+      }
+      wakePace?.();
+      wakePace = null;
     };
 
     spark.on("end", stop);
