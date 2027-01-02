@@ -1,6 +1,6 @@
-import { describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
-import { createHistoryProviderV1 } from "../history-v1.js";
+import { createHistoryProviderV1, parsePlaybackRate } from "../history-v1.js";
 
 interface Captured {
   sql: string;
@@ -419,7 +419,8 @@ describe("history-v1 streamHistory chunking", () => {
         `p${i}`,
       ),
     );
-    const { queries, stop } = streamOnce([full, []]);
+    // Fast enough that pacing the page's 30 s of deltas takes a few ms.
+    const { queries, stop } = streamOnce([full, []], 6000);
     await waitForQueries(queries, 2);
     stop();
     assert.ok(
@@ -439,7 +440,7 @@ describe("history-v1 streamHistory chunking", () => {
     // Not every row shares currentTime's own millisecond, so the cursor
     // parks on the tie rather than stepping over it.
     tied[0] = row("2024-01-01T00:00:05.000000Z", "earlier");
-    const { queries, stop } = streamOnce([tied, []]);
+    const { queries, stop } = streamOnce([tied, []], 6000);
     await waitForQueries(queries, 2);
     stop();
 
@@ -478,6 +479,205 @@ describe("history-v1 streamHistory chunking", () => {
       queries[1].includes("2024-01-01T00:01:00.000"),
       `expected the next 60s window, got: ${queries[1]}`,
     );
+  });
+});
+
+describe("history-v1 streamHistory pacing", () => {
+  afterEach(() => mock.timers.reset());
+
+  const row = (ts: string) => [
+    ts,
+    "navigation.speedOverGround",
+    "self",
+    "1",
+    "number",
+  ];
+
+  function streamPaced(datasets: unknown[][][], playbackRate: unknown) {
+    mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    let call = 0;
+    const client = {
+      exec: async (sql: string) => {
+        if (sql.includes("LATEST ON")) {
+          return { columns: [], dataset: [], count: 0, timestamp: 0 };
+        }
+        const dataset = datasets[Math.min(call++, datasets.length - 1)];
+        return { columns: [], dataset, count: dataset.length, timestamp: 0 };
+      },
+      toObjects: (result: { dataset: unknown[][] }) =>
+        result.dataset.map((r) => ({
+          ts: r[0],
+          path: r[1],
+          context: r[2],
+          valuetext: r[3],
+          kind: r[4],
+        })),
+    } as unknown as HistoryClient;
+    const written: { updates: { timestamp: string }[] }[] = [];
+    const provider = createHistoryProviderV1(client, SELF, noop);
+    const stop = provider.streamHistory(
+      {
+        write: (d: unknown) => written.push(d as (typeof written)[number]),
+        on: () => {},
+      },
+      {
+        startTime: new Date("2024-01-01T00:00:00Z"),
+        playbackRate: playbackRate as number,
+      },
+      () => {},
+    );
+    return { written, stop };
+  }
+
+  // The reads are promises, which mocked timers do not drive: let them
+  // settle before and after moving the clock.
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+  const advance = async (ms: number) => {
+    await settle();
+    mock.timers.tick(ms);
+    await settle();
+  };
+  const sentTimes = (written: { updates: { timestamp: string }[] }[]) =>
+    written.map((d) => d.updates[0].timestamp);
+
+  it("sends each delta when its recorded time is due", async () => {
+    const { written, stop } = streamPaced(
+      [
+        [
+          row("2024-01-01T00:00:00.000000Z"),
+          row("2024-01-01T00:00:10.000000Z"),
+          row("2024-01-01T00:00:20.000000Z"),
+        ],
+        [],
+      ],
+      1,
+    );
+    try {
+      await advance(0);
+      assert.deepEqual(sentTimes(written), ["2024-01-01T00:00:00.000000Z"]);
+      await advance(9_000);
+      assert.equal(written.length, 1, "the 10 s delta is not due yet");
+      await advance(1_000);
+      assert.equal(written.length, 2);
+      await advance(10_000);
+      assert.equal(written.length, 3);
+    } finally {
+      stop();
+    }
+  });
+
+  it("divides the wait by the rate, also below 1", async () => {
+    // The server hands the rate over as the query string's text.
+    const { written, stop } = streamPaced(
+      [
+        [
+          row("2024-01-01T00:00:00.000000Z"),
+          row("2024-01-01T00:00:10.000000Z"),
+        ],
+        [],
+      ],
+      "0.5",
+    );
+    try {
+      await advance(19_000);
+      assert.equal(written.length, 1, "at half speed 10 s take 20 s");
+      await advance(1_000);
+      assert.equal(written.length, 2);
+    } finally {
+      stop();
+    }
+  });
+
+  it("skips a long gap without recordings instead of waiting it out", async () => {
+    const { written, stop } = streamPaced(
+      [
+        [row("2024-01-01T00:00:00.000000Z")],
+        [row("2024-01-01T03:00:00.000000Z")],
+        [],
+      ],
+      1,
+    );
+    try {
+      await advance(0);
+      await advance(0);
+      assert.deepEqual(sentTimes(written), [
+        "2024-01-01T00:00:00.000000Z",
+        "2024-01-01T03:00:00.000000Z",
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("skips a long gap also when its empty windows are read fast", async () => {
+    // At a high rate the empty windows of the gap move the playback position
+    // past the gap, which must not leave the deltas after it unpaced.
+    const empty: unknown[][] = [];
+    const { written, stop } = streamPaced(
+      [
+        [row("2024-01-01T00:00:00.000000Z")],
+        ...Array.from({ length: 30 }, () => empty),
+        [
+          row("2024-01-01T00:31:00.000000Z"),
+          row("2024-01-01T00:31:10.000000Z"),
+        ],
+        [],
+      ],
+      1000,
+    );
+    try {
+      for (let i = 0; i < 31; i++) await advance(100);
+      assert.equal(
+        written.length,
+        2,
+        "the first delta after the gap is due now",
+      );
+      await advance(5);
+      assert.equal(written.length, 2, "the next one waits its 10 ms");
+      await advance(5);
+      assert.equal(written.length, 3);
+    } finally {
+      stop();
+    }
+  });
+
+  it("waits longer than the timer limit in pieces", async () => {
+    const { written, stop } = streamPaced(
+      [
+        [
+          row("2024-01-01T00:00:00.000000Z"),
+          row("2024-01-01T00:00:10.000000Z"),
+        ],
+        [],
+      ],
+      "0.000001",
+    );
+    try {
+      await advance(0);
+      await advance(2 ** 31);
+      assert.equal(written.length, 1, "10 s at this rate take 1e10 ms");
+      await advance(1e10);
+      assert.equal(written.length, 2);
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("parsePlaybackRate", () => {
+  it("keeps any positive rate", () => {
+    assert.equal(parsePlaybackRate(0.5), 0.5);
+    assert.equal(parsePlaybackRate("10"), 10);
+  });
+
+  it("falls back to real time for a missing or unusable rate", () => {
+    for (const rate of [undefined, "", "fast", 0, -2, Infinity]) {
+      assert.equal(parsePlaybackRate(rate), 1, String(rate));
+    }
   });
 });
 
@@ -534,7 +734,7 @@ describe("history-v1 playback vessel-name injection", () => {
     const provider = createHistoryProviderV1(client, SELF, noop);
     const stop = provider.streamHistory(
       { write: (d: unknown) => written.push(d as WrittenDelta), on: () => {} },
-      { startTime: new Date("2024-01-01T00:00:00Z"), playbackRate: 1 },
+      { startTime: new Date("2024-01-01T00:00:00Z"), playbackRate: 1000 },
       () => {},
     );
     return { written, stop, nameQueries };
